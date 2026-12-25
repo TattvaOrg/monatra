@@ -14,7 +14,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
 use crate::backend::DisplayBackend;
 use crate::layout::{SnapDirection, find_overlaps, normalize_origin, nudge_output, snap_output};
-use crate::model::Output;
+use crate::model::{Output, WindowInfo};
 use crate::persist::{
     ProfileStore, apply_saved_profile, default_profiles_path, load_profiles, save_profiles,
     snapshot_outputs,
@@ -26,6 +26,7 @@ const ROLLBACK_SECONDS: u64 = 12;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ModeState {
     Normal,
+    Windows,
     SnapSelect,
     ConfirmApply { deadline: Instant },
     SaveProfile { input: String },
@@ -35,8 +36,11 @@ enum ModeState {
 pub struct App<'a> {
     backend: &'a dyn DisplayBackend,
     outputs: Vec<Output>,
+    windows: Vec<WindowInfo>,
     snapshot_before_apply: Option<Vec<Output>>,
     selected: usize,
+    selected_window: usize,
+    target_output: usize,
     dry_run: bool,
     status: String,
     mode: ModeState,
@@ -44,11 +48,15 @@ pub struct App<'a> {
 
 impl<'a> App<'a> {
     pub fn new(backend: &'a dyn DisplayBackend, outputs: Vec<Output>, dry_run: bool) -> Self {
+        let windows = backend.list_windows().unwrap_or_default();
         Self {
             backend,
             outputs,
+            windows,
             snapshot_before_apply: None,
             selected: 0,
+            selected_window: 0,
+            target_output: 0,
             dry_run,
             status: format!(
                 "Loaded {} output(s) via {}",
@@ -200,6 +208,43 @@ impl<'a> App<'a> {
                 }
                 return Ok(false);
             }
+            ModeState::Windows => {
+                match key.code {
+                    KeyCode::Char('q') => return Ok(true),
+                    KeyCode::Esc | KeyCode::Char('v') => {
+                        self.mode = ModeState::Normal;
+                        self.status = "Returned to layout view".to_string();
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if self.selected_window > 0 {
+                            self.selected_window -= 1;
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if self.selected_window + 1 < self.windows.len() {
+                            self.selected_window += 1;
+                        }
+                    }
+                    KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
+                        if !self.outputs.is_empty() {
+                            self.target_output =
+                                (self.target_output + self.outputs.len() - 1) % self.outputs.len();
+                        }
+                    }
+                    KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
+                        if !self.outputs.is_empty() {
+                            self.target_output = (self.target_output + 1) % self.outputs.len();
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => self.move_selected_window(),
+                    KeyCode::Char('r') => {
+                        self.refresh_outputs();
+                        self.refresh_windows();
+                    }
+                    _ => {}
+                }
+                return Ok(false);
+            }
             ModeState::Normal => {}
         }
 
@@ -235,6 +280,11 @@ impl<'a> App<'a> {
             KeyCode::Char('t') => self.cycle_transform(),
             KeyCode::Char('e') => self.toggle_enabled(),
             KeyCode::Char('a') => self.apply_changes(),
+            KeyCode::Char('v') => {
+                self.refresh_windows();
+                self.mode = ModeState::Windows;
+                self.status = format!("Apps view: {} window(s)", self.windows.len());
+            }
             KeyCode::Char('r') => self.refresh_outputs(),
             KeyCode::Char('w') => {
                 self.mode = ModeState::SaveProfile {
@@ -368,6 +418,51 @@ impl<'a> App<'a> {
         }
     }
 
+    fn refresh_windows(&mut self) {
+        match self.backend.list_windows() {
+            Ok(list) => {
+                self.windows = list;
+                if self.selected_window >= self.windows.len() {
+                    self.selected_window = 0;
+                }
+            }
+            Err(err) => {
+                self.status = format!("Window refresh failed: {err}");
+            }
+        }
+    }
+
+    fn move_selected_window(&mut self) {
+        let Some(win) = self.windows.get(self.selected_window).cloned() else {
+            self.status = "No window selected".to_string();
+            return;
+        };
+        let Some(target) = self.outputs.get(self.target_output).cloned() else {
+            self.status = "No target screen selected".to_string();
+            return;
+        };
+        if !target.enabled {
+            self.status = format!("Target screen {} is disabled", target.name);
+            return;
+        }
+        match self
+            .backend
+            .move_window_to_output(win.id, &target.name, self.dry_run)
+        {
+            Ok(cmd) => {
+                if self.dry_run {
+                    self.status = format!("Dry-run: {cmd}");
+                } else {
+                    self.status = format!("Moved {} to {}", win.app_id, target.name);
+                    self.refresh_windows();
+                }
+            }
+            Err(err) => {
+                self.status = format!("Move failed: {err}");
+            }
+        }
+    }
+
     fn save_profile(&mut self, name: &str) {
         let path = match default_profiles_path() {
             Ok(p) => p,
@@ -438,26 +533,95 @@ impl<'a> App<'a> {
             ])
             .split(frame.area());
 
-        let main_panes = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-            .split(outer[0]);
+        if self.mode == ModeState::Windows {
+            let win_panes = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+                .split(outer[0]);
+            self.render_windows_view(frame, win_panes[0], win_panes[1]);
+        } else {
+            let main_panes = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+                .split(outer[0]);
 
-        render_canvas(frame, main_panes[0], &self.outputs, self.selected);
-        self.render_inspector(frame, main_panes[1]);
+            render_canvas(frame, main_panes[0], &self.outputs, self.selected);
+            self.render_inspector(frame, main_panes[1]);
+        }
 
         let status_block = Block::default().borders(Borders::ALL).title(" Status ");
         let status_p = Paragraph::new(self.status.as_str()).block(status_block);
         frame.render_widget(status_p, outer[1]);
 
-        let help = Paragraph::new(
-            "Tab:select  Arrows/hjkl:move  s:snap  m/M:mode  +/-:scale  t:rotate  e:toggle  a:apply  w:save  o:load  r:refresh  q:quit",
-        )
-        .style(Style::default().fg(Color::DarkGray))
-        .wrap(Wrap { trim: true });
+        let help_text = if self.mode == ModeState::Windows {
+            "Up/Down:app  Left/Right/Tab:target-screen  Enter:move  r:refresh  v/Esc:layout  q:quit"
+        } else {
+            "Tab:select  Arrows/hjkl:move  s:snap  m/M:mode  +/-:scale  t:rotate  e:toggle  a:apply  v:apps  w:save  o:load  r:refresh  q:quit"
+        };
+        let help = Paragraph::new(help_text)
+            .style(Style::default().fg(Color::DarkGray))
+            .wrap(Wrap { trim: true });
         frame.render_widget(help, outer[2]);
 
         self.render_modal(frame);
+    }
+
+    fn render_windows_view(&self, frame: &mut ratatui::Frame, left: Rect, right: Rect) {
+        let items: Vec<ListItem> = self
+            .windows
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let marker = if i == self.selected_window { "*" } else { " " };
+                let app = if w.app_id.is_empty() {
+                    "app"
+                } else {
+                    w.app_id.as_str()
+                };
+                let line = format!("{marker} [{}] {} - {}", w.output, app, w.title);
+                let style = if i == self.selected_window {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                ListItem::new(line).style(style)
+            })
+            .collect();
+
+        let win_list = List::new(items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Open Apps / Windows "),
+        );
+        frame.render_widget(win_list, left);
+
+        let target_items: Vec<ListItem> = self
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                let marker = if i == self.target_output { ">" } else { " " };
+                let state = if o.enabled { "on" } else { "off" };
+                let line = format!("{marker} {} [{state}]", o.display_label());
+                let style = if i == self.target_output {
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                ListItem::new(line).style(style)
+            })
+            .collect();
+
+        let target_list = List::new(target_items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Target Screen (Enter to move) "),
+        );
+        frame.render_widget(target_list, right);
     }
 
     fn render_inspector(&self, frame: &mut ratatui::Frame, area: Rect) {
@@ -567,7 +731,7 @@ impl<'a> App<'a> {
                 );
                 frame.render_widget(list, area);
             }
-            ModeState::Normal | ModeState::SnapSelect => {}
+            ModeState::Normal | ModeState::SnapSelect | ModeState::Windows => {}
         }
     }
 }
