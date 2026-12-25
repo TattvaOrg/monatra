@@ -4,7 +4,7 @@ use std::process::Command;
 use serde::Deserialize;
 
 use crate::backend::DisplayBackend;
-use crate::model::{Mode, Output, Transform, WindowInfo};
+use crate::model::{Mode, Output, Transform, WindowAction, WindowInfo};
 
 #[derive(Debug, Deserialize)]
 struct NiriMode {
@@ -264,6 +264,38 @@ impl DisplayBackend for NiriBackend {
             "--id".to_string(),
             window_id.to_string(),
             output_name.to_string(),
+        ];
+        let rendered = format!("{} {}", self.bin, args.join(" "));
+        if !dry_run {
+            let status = Command::new(&self.bin)
+                .args(&args)
+                .output()
+                .map_err(|e| format!("failed to run `{rendered}`: {e}"))?;
+            if !status.status.success() {
+                let stderr = String::from_utf8_lossy(&status.stderr);
+                return Err(format!("`{rendered}` failed: {}", stderr.trim()));
+            }
+        }
+        Ok(rendered)
+    }
+
+    fn window_action(
+        &self,
+        window_id: u64,
+        action: WindowAction,
+        dry_run: bool,
+    ) -> Result<String, String> {
+        let subcmd = match action {
+            WindowAction::Focus => "focus-window",
+            WindowAction::Fullscreen => "fullscreen-window",
+            WindowAction::Close => "close-window",
+        };
+        let args = vec![
+            "msg".to_string(),
+            "action".to_string(),
+            subcmd.to_string(),
+            "--id".to_string(),
+            window_id.to_string(),
         ];
         let rendered = format!("{} {}", self.bin, args.join(" "));
         if !dry_run {
