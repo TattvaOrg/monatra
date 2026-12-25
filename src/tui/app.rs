@@ -282,7 +282,8 @@ impl<'a> App<'a> {
                     KeyCode::Char('f') => self.run_window_action(WindowAction::Focus),
                     KeyCode::Char('F') => self.run_window_action(WindowAction::Fullscreen),
                     KeyCode::Char('x') => self.run_window_action(WindowAction::Close),
-                    KeyCode::Char('r') => {
+                    KeyCode::Char('r') => self.open_audio_select(),
+                    KeyCode::Char('R') => {
                         self.refresh_outputs();
                         self.refresh_windows();
                     }
@@ -330,13 +331,13 @@ impl<'a> App<'a> {
                 self.mode = ModeState::Windows;
                 self.status = format!("Apps view: {} window(s)", self.windows.len());
             }
-            KeyCode::Char('r') => self.refresh_outputs(),
+            KeyCode::Char('R') => self.refresh_outputs(),
             KeyCode::Char('w') => {
                 self.mode = ModeState::SaveProfile {
                     input: String::new(),
                 };
             }
-            KeyCode::Char('u') => self.open_audio_select(),
+            KeyCode::Char('r') | KeyCode::Char('u') => self.open_audio_select(),
             KeyCode::Char('o') => self.open_load_profile(),
             _ => {}
         }
@@ -639,9 +640,9 @@ impl<'a> App<'a> {
         frame.render_widget(status_p, outer[1]);
 
         let help_text = if self.mode == ModeState::Windows {
-            "Up/Down:app  Left/Right/Tab:screen  Enter:move  f:focus  F:fullscreen  x:close  r:refresh  v/Esc:layout  q:quit"
+            "Up/Down:app  Left/Right/Tab:screen  Enter:move  f:focus  F:fullscreen  x:close  r:audio  R:refresh  v/Esc:layout  q:quit"
         } else {
-            "Tab:select  Arrows/hjkl:move  s:snap  m/M:mode  +/-:scale  t:rotate  e:toggle  a:apply  v:apps  u:audio  w:save  o:load  r:refresh  q:quit"
+            "Tab:select  Arrows/hjkl:move  s:snap  m/M:mode  +/-:scale  t:rotate  e:toggle  a:apply  v:apps  r:audio  w:save  o:load  R:refresh  q:quit"
         };
         let help = Paragraph::new(help_text)
             .style(Style::default().fg(Color::DarkGray))
