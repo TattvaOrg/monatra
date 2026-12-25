@@ -2,6 +2,10 @@
 
 Terminal UI multi-monitor manager in Rust for Niri and Lniri.
 
+<div align=center>
+<img width="1342" alt="monatra" src="https://github.com/user-attachments/assets/7b88c794-6ba8-4fec-b789-37227c3c0256" />
+</div>
+
 ## Features
 
 - Proportional 2D layout canvas for 2 or more screens
