@@ -12,7 +12,10 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
-use crate::audio::{AudioTarget, apply_audio_target, list_audio_targets};
+use crate::audio::{
+    AudioStream, AudioTarget, apply_audio_target, list_audio_streams, list_audio_targets,
+    route_stream_to_target,
+};
 use crate::backend::DisplayBackend;
 use crate::layout::{SnapDirection, find_overlaps, normalize_origin, nudge_output, snap_output};
 use crate::model::{Output, WindowAction, WindowInfo};
@@ -28,6 +31,12 @@ const ROLLBACK_SECONDS: u64 = 12;
 enum ModeState {
     Normal,
     Windows,
+    Audio {
+        streams: Vec<AudioStream>,
+        targets: Vec<AudioTarget>,
+        stream_cursor: usize,
+        target_cursor: usize,
+    },
     SnapSelect,
     ConfirmApply {
         deadline: Instant,
@@ -37,10 +46,6 @@ enum ModeState {
     },
     LoadProfile {
         names: Vec<String>,
-        cursor: usize,
-    },
-    AudioSelect {
-        targets: Vec<AudioTarget>,
         cursor: usize,
     },
 }
@@ -194,31 +199,71 @@ impl<'a> App<'a> {
                 }
                 return Ok(false);
             }
-            ModeState::AudioSelect { targets, cursor } => {
+            ModeState::Audio {
+                streams,
+                targets,
+                stream_cursor,
+                target_cursor,
+            } => {
+                let total_rows = 1 + streams.len();
                 match key.code {
-                    KeyCode::Esc | KeyCode::Char('u') | KeyCode::Char('r') => {
+                    KeyCode::Char('q') => return Ok(true),
+                    KeyCode::Esc | KeyCode::Char('r') => {
                         self.mode = ModeState::Normal;
-                        self.status = "Audio selection closed".to_string();
+                        self.status = "Returned to layout view".to_string();
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
-                        if *cursor > 0 {
-                            *cursor -= 1;
+                        if *stream_cursor > 0 {
+                            *stream_cursor -= 1;
                         }
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        if *cursor + 1 < targets.len() {
-                            *cursor += 1;
+                        if *stream_cursor + 1 < total_rows {
+                            *stream_cursor += 1;
                         }
                     }
-                    KeyCode::Enter => {
-                        let chosen = targets.get(*cursor).cloned();
-                        self.mode = ModeState::Normal;
-                        if let Some(target) = chosen {
-                            match apply_audio_target(&target, self.dry_run) {
-                                Ok(msg) => self.status = msg,
+                    KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
+                        if !targets.is_empty() {
+                            *target_cursor = (*target_cursor + targets.len() - 1) % targets.len();
+                        }
+                    }
+                    KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
+                        if !targets.is_empty() {
+                            *target_cursor = (*target_cursor + 1) % targets.len();
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        if let Some(target) = targets.get(*target_cursor).cloned() {
+                            let res = if *stream_cursor == 0 {
+                                apply_audio_target(&target, self.dry_run)
+                            } else if let Some(stream) = streams.get(*stream_cursor - 1) {
+                                route_stream_to_target(stream.id, &target, self.dry_run)
+                            } else {
+                                Ok("No stream selected".to_string())
+                            };
+                            match res {
+                                Ok(msg) => {
+                                    self.status = msg;
+                                    self.open_audio_select();
+                                }
                                 Err(err) => self.status = err,
                             }
                         }
+                    }
+                    KeyCode::Char('a') => {
+                        if let Some(target) = targets.get(*target_cursor).cloned() {
+                            match apply_audio_target(&target, self.dry_run) {
+                                Ok(msg) => {
+                                    self.status = msg;
+                                    self.open_audio_select();
+                                }
+                                Err(err) => self.status = err,
+                            }
+                        }
+                    }
+                    KeyCode::Char('R') => {
+                        self.open_audio_select();
+                        self.status = "Refreshed audio streams and devices".to_string();
                     }
                     _ => {}
                 }
@@ -554,17 +599,35 @@ impl<'a> App<'a> {
     }
 
     fn open_audio_select(&mut self) {
-        match list_audio_targets() {
-            Ok(targets) => {
-                if targets.is_empty() {
-                    self.status = "No audio outputs found".to_string();
-                } else {
-                    let cursor = targets.iter().position(|t| t.is_active).unwrap_or(0);
-                    self.mode = ModeState::AudioSelect { targets, cursor };
-                }
+        let targets = match list_audio_targets() {
+            Ok(t) => t,
+            Err(err) => {
+                self.status = err;
+                return;
             }
-            Err(err) => self.status = err,
+        };
+        if targets.is_empty() {
+            self.status = "No audio outputs found".to_string();
+            return;
         }
+        let streams = list_audio_streams().unwrap_or_default();
+        let target_cursor = targets.iter().position(|t| t.is_active).unwrap_or(0);
+        let stream_cursor = if let ModeState::Audio { stream_cursor, .. } = self.mode {
+            stream_cursor.min(streams.len())
+        } else {
+            0
+        };
+        self.status = format!(
+            "Audio view: {} stream(s), {} device(s)",
+            streams.len(),
+            targets.len()
+        );
+        self.mode = ModeState::Audio {
+            streams,
+            targets,
+            stream_cursor,
+            target_cursor,
+        };
     }
 
     fn open_load_profile(&mut self) {
@@ -625,6 +688,26 @@ impl<'a> App<'a> {
                 .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
                 .split(outer[0]);
             self.render_windows_view(frame, win_panes[0], win_panes[1]);
+        } else if let ModeState::Audio {
+            streams,
+            targets,
+            stream_cursor,
+            target_cursor,
+        } = &self.mode
+        {
+            let audio_panes = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+                .split(outer[0]);
+            self.render_audio_view(
+                frame,
+                audio_panes[0],
+                audio_panes[1],
+                streams,
+                targets,
+                *stream_cursor,
+                *target_cursor,
+            );
         } else {
             let main_panes = Layout::default()
                 .direction(Direction::Horizontal)
@@ -641,6 +724,8 @@ impl<'a> App<'a> {
 
         let help_text = if self.mode == ModeState::Windows {
             "Up/Down:app  Left/Right/Tab:screen  Enter:move  f:focus  F:fullscreen  x:close  r:audio  R:refresh  v/Esc:layout  q:quit"
+        } else if matches!(self.mode, ModeState::Audio { .. }) {
+            "Up/Down:stream  Left/Right/Tab:device  Enter:route  a:move-all  R:refresh  r/Esc:layout  q:quit"
         } else {
             "Tab:select  Arrows/hjkl:move  s:snap  m/M:mode  +/-:scale  t:rotate  e:toggle  a:apply  v:apps  r:audio  w:save  o:load  R:refresh  q:quit"
         };
@@ -706,6 +791,88 @@ impl<'a> App<'a> {
             Block::default()
                 .borders(Borders::ALL)
                 .title(" Target Screen (Enter to move) "),
+        );
+        frame.render_widget(target_list, right);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_audio_view(
+        &self,
+        frame: &mut ratatui::Frame,
+        left: Rect,
+        right: Rect,
+        streams: &[AudioStream],
+        targets: &[AudioTarget],
+        stream_cursor: usize,
+        target_cursor: usize,
+    ) {
+        let mut stream_items = Vec::with_capacity(1 + streams.len());
+        let def_marker = if stream_cursor == 0 { "*" } else { " " };
+        let def_style = if stream_cursor == 0 {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        stream_items.push(
+            ListItem::new(format!("{def_marker} [System Default / Move All Streams]"))
+                .style(def_style),
+        );
+
+        for (i, s) in streams.iter().enumerate() {
+            let idx = i + 1;
+            let marker = if idx == stream_cursor { "*" } else { " " };
+            let app = if s.app_name.is_empty() {
+                "Audio"
+            } else {
+                s.app_name.as_str()
+            };
+            let media = if s.media_name.is_empty() {
+                String::new()
+            } else {
+                format!(" - {}", s.media_name)
+            };
+            let line = format!("{marker} #{}: {}{} -> {}", s.id, app, media, s.sink_label);
+            let style = if idx == stream_cursor {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            stream_items.push(ListItem::new(line).style(style));
+        }
+
+        let stream_list = List::new(stream_items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Playing Audio Streams "),
+        );
+        frame.render_widget(stream_list, left);
+
+        let target_items: Vec<ListItem> = targets
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let marker = if i == target_cursor { ">" } else { " " };
+                let active = if t.is_active { " [active]" } else { "" };
+                let line = format!("{marker} {}{active}", t.label);
+                let style = if i == target_cursor {
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                ListItem::new(line).style(style)
+            })
+            .collect();
+
+        let target_list = List::new(target_items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Output Devices (Enter to route) "),
         );
         frame.render_widget(target_list, right);
     }
@@ -817,27 +984,10 @@ impl<'a> App<'a> {
                 );
                 frame.render_widget(list, area);
             }
-            ModeState::AudioSelect { targets, cursor } => {
-                let area = centered_rect(64, 10, frame.area());
-                frame.render_widget(Clear, area);
-                let items: Vec<ListItem> = targets
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| {
-                        let prefix = if i == *cursor { "> " } else { "  " };
-                        let mark = if t.is_active { " [active]" } else { "" };
-                        ListItem::new(format!("{prefix}{}{mark}", t.label))
-                    })
-                    .collect();
-                let list = List::new(items).block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::Cyan))
-                        .title(" Audio Output (Enter / Esc) "),
-                );
-                frame.render_widget(list, area);
-            }
-            ModeState::Normal | ModeState::SnapSelect | ModeState::Windows => {}
+            ModeState::Normal
+            | ModeState::SnapSelect
+            | ModeState::Windows
+            | ModeState::Audio { .. } => {}
         }
     }
 }
