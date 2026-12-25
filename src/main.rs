@@ -5,6 +5,7 @@ mod layout;
 mod model;
 mod persist;
 mod tui;
+mod watch;
 
 use std::process;
 
@@ -35,6 +36,14 @@ fn main() {
     }
 
     let backend = NiriBackend::default();
+    if opts.watch {
+        if let Err(err) = watch::run_watch(&backend, opts.profile.as_deref(), opts.dry_run) {
+            eprintln!("error: {err}");
+            process::exit(1);
+        }
+        return;
+    }
+
     let mut outputs = match backend.list_outputs() {
         Ok(list) => list,
         Err(err) => {
