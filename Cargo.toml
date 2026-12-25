@@ -1,0 +1,8 @@
+[package]
+name = "monatra"
+version = "0.1.0"
+edition = "2024"
+description = "Terminal UI multi-monitor manager for Niri and Lniri"
+license = "MIT"
+
+[dependencies]
