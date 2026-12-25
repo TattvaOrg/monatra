@@ -38,10 +38,7 @@ struct ParsedSink {
 
 fn parse_availability(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    if lower.contains("not available") || lower.contains("available: no") {
-        return false;
-    }
-    true
+    !(lower.contains("not available") || lower.contains("available: no"))
 }
 
 fn parse_cards(raw: &str) -> Vec<ParsedCard> {
