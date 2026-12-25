@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::process::Command;
 
 use serde::Deserialize;
 
 use crate::backend::DisplayBackend;
-use crate::model::{Mode, Output, Transform};
+use crate::model::{Mode, Output, Transform, WindowInfo};
 
 #[derive(Debug, Deserialize)]
 struct NiriMode {
@@ -22,6 +22,24 @@ struct NiriLogical {
     height: u32,
     scale: f64,
     transform: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct NiriWorkspace {
+    id: u64,
+    output: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NiriWindow {
+    id: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    app_id: String,
+    workspace_id: Option<u64>,
+    #[serde(default)]
+    is_focused: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -208,6 +226,92 @@ impl DisplayBackend for NiriBackend {
 
         Ok(rendered)
     }
+
+    fn list_windows(&self) -> Result<Vec<WindowInfo>, String> {
+        let ws_out = Command::new(&self.bin)
+            .args(["msg", "--json", "workspaces"])
+            .output()
+            .map_err(|e| format!("failed to run `{} msg --json workspaces`: {e}", self.bin))?;
+        if !ws_out.status.success() {
+            let stderr = String::from_utf8_lossy(&ws_out.stderr);
+            return Err(format!("niri workspaces failed: {}", stderr.trim()));
+        }
+
+        let win_out = Command::new(&self.bin)
+            .args(["msg", "--json", "windows"])
+            .output()
+            .map_err(|e| format!("failed to run `{} msg --json windows`: {e}", self.bin))?;
+        if !win_out.status.success() {
+            let stderr = String::from_utf8_lossy(&win_out.stderr);
+            return Err(format!("niri windows failed: {}", stderr.trim()));
+        }
+
+        let ws_json = String::from_utf8_lossy(&ws_out.stdout);
+        let win_json = String::from_utf8_lossy(&win_out.stdout);
+        Self::parse_windows_json(&ws_json, &win_json)
+    }
+
+    fn move_window_to_output(
+        &self,
+        window_id: u64,
+        output_name: &str,
+        dry_run: bool,
+    ) -> Result<String, String> {
+        let args = vec![
+            "msg".to_string(),
+            "action".to_string(),
+            "move-window-to-monitor".to_string(),
+            "--id".to_string(),
+            window_id.to_string(),
+            output_name.to_string(),
+        ];
+        let rendered = format!("{} {}", self.bin, args.join(" "));
+        if !dry_run {
+            let status = Command::new(&self.bin)
+                .args(&args)
+                .output()
+                .map_err(|e| format!("failed to run `{rendered}`: {e}"))?;
+            if !status.status.success() {
+                let stderr = String::from_utf8_lossy(&status.stderr);
+                return Err(format!("`{rendered}` failed: {}", stderr.trim()));
+            }
+        }
+        Ok(rendered)
+    }
+}
+
+impl NiriBackend {
+    pub fn parse_windows_json(ws_raw: &str, win_raw: &str) -> Result<Vec<WindowInfo>, String> {
+        let workspaces: Vec<NiriWorkspace> = serde_json::from_str(ws_raw)
+            .map_err(|e| format!("failed to parse workspaces json: {e}"))?;
+        let windows: Vec<NiriWindow> = serde_json::from_str(win_raw)
+            .map_err(|e| format!("failed to parse windows json: {e}"))?;
+
+        let ws_map: HashMap<u64, String> = workspaces
+            .into_iter()
+            .filter_map(|w| w.output.map(|out| (w.id, out)))
+            .collect();
+
+        let mut list: Vec<WindowInfo> = windows
+            .into_iter()
+            .map(|w| {
+                let output = w
+                    .workspace_id
+                    .and_then(|id| ws_map.get(&id).cloned())
+                    .unwrap_or_else(|| "unknown".to_string());
+                WindowInfo {
+                    id: w.id,
+                    title: w.title,
+                    app_id: w.app_id,
+                    output,
+                    is_focused: w.is_focused,
+                }
+            })
+            .collect();
+
+        list.sort_by(|a, b| a.output.cmp(&b.output).then_with(|| a.id.cmp(&b.id)));
+        Ok(list)
+    }
 }
 
 #[cfg(test)]
@@ -250,5 +354,19 @@ mod tests {
             "1366".to_string(),
             "0".to_string(),
         ])));
+    }
+
+    #[test]
+    fn parses_windows_with_workspace_output() {
+        let ws = r#"[{"id":5,"output":"HDMI-A-1"},{"id":7,"output":"LVDS-1"}]"#;
+        let win = r#"[
+            {"id":5,"title":"term","app_id":"Alacritty","workspace_id":5,"is_focused":true},
+            {"id":8,"title":"Brave","app_id":"brave-browser","workspace_id":7,"is_focused":false}
+        ]"#;
+        let list = NiriBackend::parse_windows_json(ws, win).expect("valid windows json");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].output, "HDMI-A-1");
+        assert_eq!(list[1].output, "LVDS-1");
+        assert_eq!(list[1].app_id, "brave-browser");
     }
 }
