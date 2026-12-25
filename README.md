@@ -70,3 +70,11 @@ Apps/Windows view (`v`):
 - `r`: switch audio output
 - `R`: refresh apps and screens
 - `v` / `Esc`: return to Layout view
+
+Audio view (`r`):
+- `Up` / `Down` or `j` / `k`: select System Default or an individual playing audio stream
+- `Left` / `Right` or `Tab`: select output device (Speakers, Headphones, HDMI TV, Bluetooth)
+- `Enter` / `Space`: route selected stream (or set System Default)
+- `a`: move all streams to selected device
+- `R`: refresh streams and devices
+- `r` / `Esc`: return to Layout view
