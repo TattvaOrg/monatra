@@ -6,3 +6,7 @@ description = "Terminal UI multi-monitor manager for Niri and Lniri"
 license = "MIT"
 
 [dependencies]
+crossterm = "0.28"
+ratatui = "0.29"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

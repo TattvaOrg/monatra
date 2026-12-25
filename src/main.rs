@@ -1,6 +1,17 @@
+mod backend;
 mod cli;
+mod layout;
+mod model;
+mod persist;
+mod tui;
 
 use std::process;
+
+use backend::DisplayBackend;
+use backend::niri::NiriBackend;
+use layout::normalize_origin;
+use persist::{apply_saved_profile, default_profiles_path, load_profiles};
+use tui::app::App;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -22,15 +33,68 @@ fn main() {
         return;
     }
 
+    let backend = NiriBackend::default();
+    let mut outputs = match backend.list_outputs() {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!("error: {err}");
+            process::exit(1);
+        }
+    };
+
     if opts.list_outputs {
-        println!("output listing is not yet wired");
+        for out in &outputs {
+            let state = if out.enabled { "enabled" } else { "disabled" };
+            let (lw, lh) = out.effective_logical_size();
+            println!(
+                "{} [{}] {}x{} at {},{} (scale {:.2}, transform {})",
+                out.name, state, lw, lh, out.x, out.y, out.scale, out.transform
+            );
+        }
         return;
     }
 
-    if let Some(profile) = opts.profile {
-        println!("profile apply is not yet wired: {profile}");
+    if let Some(profile_name) = opts.profile {
+        let path = match default_profiles_path() {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        };
+        let store = match load_profiles(&path) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        };
+        let Some(saved) = store.profiles.get(&profile_name) else {
+            eprintln!(
+                "error: profile '{profile_name}' not found in {}",
+                path.display()
+            );
+            process::exit(1);
+        };
+        apply_saved_profile(&mut outputs, saved);
+        normalize_origin(&mut outputs);
+        match backend.apply_outputs(&outputs, opts.dry_run) {
+            Ok(cmds) => {
+                for cmd in cmds {
+                    println!("{cmd}");
+                }
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
         return;
     }
 
-    println!("monatra TUI is not yet wired (dry_run={})", opts.dry_run);
+    let mut app = App::new(&backend, outputs, opts.dry_run);
+    if let Err(err) = app.run() {
+        eprintln!("error: {err}");
+        process::exit(1);
+    }
 }
