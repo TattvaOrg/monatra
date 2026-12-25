@@ -5,6 +5,7 @@ pub struct CliOptions {
     pub show_help: bool,
     pub show_version: bool,
     pub list_outputs: bool,
+    pub watch: bool,
     pub dry_run: bool,
     pub profile: Option<String>,
 }
@@ -38,6 +39,7 @@ where
             "-h" | "--help" => opts.show_help = true,
             "-V" | "--version" => opts.show_version = true,
             "-l" | "--list" => opts.list_outputs = true,
+            "-w" | "--watch" => opts.watch = true,
             "-n" | "--dry-run" => opts.dry_run = true,
             "-p" | "--profile" => {
                 let value = iter
@@ -61,6 +63,7 @@ Options:\n  \
   -h, --help             Print help\n  \
   -V, --version          Print version\n  \
   -l, --list             List connected outputs\n  \
+  -w, --watch            Auto-apply matching profile on hotplug\n  \
   -p, --profile <name>   Apply a saved profile\n  \
   -n, --dry-run          Print commands without applying changes"
 }
