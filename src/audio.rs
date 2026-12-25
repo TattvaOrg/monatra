@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +20,15 @@ pub struct AudioTarget {
     pub available: bool,
     pub is_active: bool,
     pub action: AudioAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioStream {
+    pub id: u32,
+    pub app_name: String,
+    pub media_name: String,
+    pub sink_id: u32,
+    pub sink_label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -436,6 +446,174 @@ pub fn apply_audio_target(target: &AudioTarget, dry_run: bool) -> Result<String,
     }
 }
 
+fn friendly_sink_id_label(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("hdmi") || lower.contains("displayport") {
+        "TV / HDMI".to_string()
+    } else if lower.contains("bluez") {
+        "Bluetooth".to_string()
+    } else if lower.contains("analog") {
+        "Analog (Speakers/Jack)".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+pub fn parse_sink_id_map(short_sinks_raw: &str) -> HashMap<u32, String> {
+    let mut map = HashMap::new();
+    for line in short_sinks_raw.lines() {
+        let mut parts = line.split('\t');
+        if let (Some(id_str), Some(name)) = (parts.next(), parts.next())
+            && let Ok(id) = id_str.trim().parse::<u32>()
+        {
+            map.insert(id, friendly_sink_id_label(name.trim()));
+        }
+    }
+    map
+}
+
+fn strip_quotes(val: &str) -> String {
+    let t = val.trim();
+    t.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(t)
+        .to_string()
+}
+
+pub fn parse_sink_inputs(raw: &str, sink_labels: &HashMap<u32, String>) -> Vec<AudioStream> {
+    let mut streams = Vec::new();
+    let mut cur: Option<AudioStream> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = line.strip_prefix("Sink Input #") {
+            if let Some(s) = cur.take() {
+                streams.push(s);
+            }
+            if let Ok(id) = rest.trim().parse::<u32>() {
+                cur = Some(AudioStream {
+                    id,
+                    app_name: String::new(),
+                    media_name: String::new(),
+                    sink_id: 0,
+                    sink_label: "unknown".to_string(),
+                });
+            }
+            continue;
+        }
+        let Some(stream) = cur.as_mut() else {
+            continue;
+        };
+
+        if let Some(rest) = trimmed.strip_prefix("Sink:") {
+            if let Ok(sid) = rest.trim().parse::<u32>() {
+                stream.sink_id = sid;
+                stream.sink_label = sink_labels
+                    .get(&sid)
+                    .cloned()
+                    .unwrap_or_else(|| format!("sink #{sid}"));
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("application.name =") {
+            stream.app_name = strip_quotes(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("media.name =") {
+            stream.media_name = strip_quotes(rest);
+        }
+    }
+
+    if let Some(s) = cur {
+        streams.push(s);
+    }
+    streams
+}
+
+pub fn list_audio_streams() -> Result<Vec<AudioStream>, String> {
+    let short_out = Command::new("pactl")
+        .args(["list", "short", "sinks"])
+        .output()
+        .map_err(|e| format!("failed to run pactl list short sinks: {e}"))?;
+    let sink_labels = if short_out.status.success() {
+        parse_sink_id_map(&String::from_utf8_lossy(&short_out.stdout))
+    } else {
+        HashMap::new()
+    };
+
+    let inputs_out = Command::new("pactl")
+        .args(["list", "sink-inputs"])
+        .output()
+        .map_err(|e| format!("failed to run pactl list sink-inputs: {e}"))?;
+    if !inputs_out.status.success() {
+        let stderr = String::from_utf8_lossy(&inputs_out.stderr);
+        return Err(format!("pactl list sink-inputs failed: {}", stderr.trim()));
+    }
+
+    let raw = String::from_utf8_lossy(&inputs_out.stdout);
+    Ok(parse_sink_inputs(&raw, &sink_labels))
+}
+
+pub fn route_stream_to_target(
+    stream_id: u32,
+    target: &AudioTarget,
+    dry_run: bool,
+) -> Result<String, String> {
+    match &target.action {
+        AudioAction::UseSink { sink_name, port } => {
+            if dry_run {
+                return Ok(format!("pactl move-sink-input {stream_id} {sink_name}"));
+            }
+            if let Some(p) = port {
+                let _ = Command::new("pactl")
+                    .args(["set-sink-port", sink_name, p])
+                    .output();
+            }
+            let res = Command::new("pactl")
+                .args(["move-sink-input", &stream_id.to_string(), sink_name])
+                .output()
+                .map_err(|e| format!("failed to move stream {stream_id}: {e}"))?;
+            if !res.status.success() {
+                let stderr = String::from_utf8_lossy(&res.stderr);
+                return Err(format!("move-sink-input failed: {}", stderr.trim()));
+            }
+            Ok(format!("Routed stream #{stream_id} to {}", target.label))
+        }
+        AudioAction::SwitchCardProfile {
+            card_name,
+            profile_name,
+            port,
+        } => {
+            if dry_run {
+                return Ok(format!(
+                    "pactl set-card-profile {card_name} {profile_name} && move-sink-input {stream_id}"
+                ));
+            }
+            let res = Command::new("pactl")
+                .args(["set-card-profile", card_name, profile_name])
+                .output()
+                .map_err(|e| format!("failed to set card profile: {e}"))?;
+            if !res.status.success() {
+                let stderr = String::from_utf8_lossy(&res.stderr);
+                return Err(format!("set-card-profile failed: {}", stderr.trim()));
+            }
+            let is_hdmi = profile_name.contains("hdmi");
+            if let Some(sink_name) = find_matching_sink(is_hdmi) {
+                if let Some(p) = port {
+                    let _ = Command::new("pactl")
+                        .args(["set-sink-port", &sink_name, p])
+                        .output();
+                }
+                let res = Command::new("pactl")
+                    .args(["move-sink-input", &stream_id.to_string(), &sink_name])
+                    .output()
+                    .map_err(|e| format!("failed to move stream {stream_id}: {e}"))?;
+                if !res.status.success() {
+                    let stderr = String::from_utf8_lossy(&res.stderr);
+                    return Err(format!("move-sink-input failed: {}", stderr.trim()));
+                }
+            }
+            Ok(format!("Routed stream #{stream_id} to {}", target.label))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,5 +665,28 @@ Sink #90
                 .iter()
                 .any(|t| t.label == "TV / HDMI" && t.available)
         );
+    }
+
+    #[test]
+    fn parses_multiple_sink_inputs() {
+        let short_sinks = "57\talsa_output.pci-0000_00_1b.0.analog-stereo\tPipeWire\n\
+                           90\tbluez_output.AA_BB.1\tPipeWire\n";
+        let labels = parse_sink_id_map(short_sinks);
+        let raw_inputs = "\
+Sink Input #133
+\tSink: 90
+\t\tapplication.name = \"Brave\"
+\t\tmedia.name = \"YouTube\"
+Sink Input #140
+\tSink: 57
+\t\tapplication.name = \"mpv\"
+\t\tmedia.name = \"Music\"
+";
+        let streams = parse_sink_inputs(raw_inputs, &labels);
+        assert_eq!(streams.len(), 2);
+        assert_eq!(streams[0].app_name, "Brave");
+        assert_eq!(streams[0].sink_label, "Bluetooth");
+        assert_eq!(streams[1].app_name, "mpv");
+        assert_eq!(streams[1].sink_label, "Analog (Speakers/Jack)");
     }
 }
