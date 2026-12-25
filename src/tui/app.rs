@@ -12,7 +12,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
-use crate::audio::{AudioSink, list_sinks, set_default_sink};
+use crate::audio::{AudioTarget, apply_audio_target, list_audio_targets};
 use crate::backend::DisplayBackend;
 use crate::layout::{SnapDirection, find_overlaps, normalize_origin, nudge_output, snap_output};
 use crate::model::{Output, WindowAction, WindowInfo};
@@ -40,7 +40,7 @@ enum ModeState {
         cursor: usize,
     },
     AudioSelect {
-        sinks: Vec<AudioSink>,
+        targets: Vec<AudioTarget>,
         cursor: usize,
     },
 }
@@ -194,9 +194,9 @@ impl<'a> App<'a> {
                 }
                 return Ok(false);
             }
-            ModeState::AudioSelect { sinks, cursor } => {
+            ModeState::AudioSelect { targets, cursor } => {
                 match key.code {
-                    KeyCode::Esc | KeyCode::Char('u') => {
+                    KeyCode::Esc | KeyCode::Char('u') | KeyCode::Char('r') => {
                         self.mode = ModeState::Normal;
                         self.status = "Audio selection closed".to_string();
                     }
@@ -206,22 +206,16 @@ impl<'a> App<'a> {
                         }
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        if *cursor + 1 < sinks.len() {
+                        if *cursor + 1 < targets.len() {
                             *cursor += 1;
                         }
                     }
                     KeyCode::Enter => {
-                        let chosen = sinks.get(*cursor).cloned();
+                        let chosen = targets.get(*cursor).cloned();
                         self.mode = ModeState::Normal;
-                        if let Some(sink) = chosen {
-                            match set_default_sink(&sink.name, self.dry_run) {
-                                Ok(cmd) => {
-                                    if self.dry_run {
-                                        self.status = format!("Dry-run: {cmd}");
-                                    } else {
-                                        self.status = format!("Audio output: {}", sink.label);
-                                    }
-                                }
+                        if let Some(target) = chosen {
+                            match apply_audio_target(&target, self.dry_run) {
+                                Ok(msg) => self.status = msg,
                                 Err(err) => self.status = err,
                             }
                         }
@@ -559,13 +553,13 @@ impl<'a> App<'a> {
     }
 
     fn open_audio_select(&mut self) {
-        match list_sinks() {
-            Ok(sinks) => {
-                if sinks.is_empty() {
-                    self.status = "No audio sinks found".to_string();
+        match list_audio_targets() {
+            Ok(targets) => {
+                if targets.is_empty() {
+                    self.status = "No audio outputs found".to_string();
                 } else {
-                    let cursor = sinks.iter().position(|s| s.is_default).unwrap_or(0);
-                    self.mode = ModeState::AudioSelect { sinks, cursor };
+                    let cursor = targets.iter().position(|t| t.is_active).unwrap_or(0);
+                    self.mode = ModeState::AudioSelect { targets, cursor };
                 }
             }
             Err(err) => self.status = err,
@@ -822,16 +816,16 @@ impl<'a> App<'a> {
                 );
                 frame.render_widget(list, area);
             }
-            ModeState::AudioSelect { sinks, cursor } => {
+            ModeState::AudioSelect { targets, cursor } => {
                 let area = centered_rect(64, 10, frame.area());
                 frame.render_widget(Clear, area);
-                let items: Vec<ListItem> = sinks
+                let items: Vec<ListItem> = targets
                     .iter()
                     .enumerate()
-                    .map(|(i, s)| {
+                    .map(|(i, t)| {
                         let prefix = if i == *cursor { "> " } else { "  " };
-                        let mark = if s.is_default { " [active]" } else { "" };
-                        ListItem::new(format!("{prefix}{}{mark}", s.label))
+                        let mark = if t.is_active { " [active]" } else { "" };
+                        ListItem::new(format!("{prefix}{}{mark}", t.label))
                     })
                     .collect();
                 let list = List::new(items).block(
