@@ -12,6 +12,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
+use crate::audio::{AudioSink, list_sinks, set_default_sink};
 use crate::backend::DisplayBackend;
 use crate::layout::{SnapDirection, find_overlaps, normalize_origin, nudge_output, snap_output};
 use crate::model::{Output, WindowAction, WindowInfo};
@@ -28,9 +29,20 @@ enum ModeState {
     Normal,
     Windows,
     SnapSelect,
-    ConfirmApply { deadline: Instant },
-    SaveProfile { input: String },
-    LoadProfile { names: Vec<String>, cursor: usize },
+    ConfirmApply {
+        deadline: Instant,
+    },
+    SaveProfile {
+        input: String,
+    },
+    LoadProfile {
+        names: Vec<String>,
+        cursor: usize,
+    },
+    AudioSelect {
+        sinks: Vec<AudioSink>,
+        cursor: usize,
+    },
 }
 
 pub struct App<'a> {
@@ -182,6 +194,42 @@ impl<'a> App<'a> {
                 }
                 return Ok(false);
             }
+            ModeState::AudioSelect { sinks, cursor } => {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('u') => {
+                        self.mode = ModeState::Normal;
+                        self.status = "Audio selection closed".to_string();
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if *cursor > 0 {
+                            *cursor -= 1;
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if *cursor + 1 < sinks.len() {
+                            *cursor += 1;
+                        }
+                    }
+                    KeyCode::Enter => {
+                        let chosen = sinks.get(*cursor).cloned();
+                        self.mode = ModeState::Normal;
+                        if let Some(sink) = chosen {
+                            match set_default_sink(&sink.name, self.dry_run) {
+                                Ok(cmd) => {
+                                    if self.dry_run {
+                                        self.status = format!("Dry-run: {cmd}");
+                                    } else {
+                                        self.status = format!("Audio output: {}", sink.label);
+                                    }
+                                }
+                                Err(err) => self.status = err,
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                return Ok(false);
+            }
             ModeState::SnapSelect => {
                 let dir = match key.code {
                     KeyCode::Left | KeyCode::Char('h') => Some(SnapDirection::LeftOf),
@@ -294,6 +342,7 @@ impl<'a> App<'a> {
                     input: String::new(),
                 };
             }
+            KeyCode::Char('u') => self.open_audio_select(),
             KeyCode::Char('o') => self.open_load_profile(),
             _ => {}
         }
@@ -509,6 +558,20 @@ impl<'a> App<'a> {
         }
     }
 
+    fn open_audio_select(&mut self) {
+        match list_sinks() {
+            Ok(sinks) => {
+                if sinks.is_empty() {
+                    self.status = "No audio sinks found".to_string();
+                } else {
+                    let cursor = sinks.iter().position(|s| s.is_default).unwrap_or(0);
+                    self.mode = ModeState::AudioSelect { sinks, cursor };
+                }
+            }
+            Err(err) => self.status = err,
+        }
+    }
+
     fn open_load_profile(&mut self) {
         let path = match default_profiles_path() {
             Ok(p) => p,
@@ -584,7 +647,7 @@ impl<'a> App<'a> {
         let help_text = if self.mode == ModeState::Windows {
             "Up/Down:app  Left/Right/Tab:screen  Enter:move  f:focus  F:fullscreen  x:close  r:refresh  v/Esc:layout  q:quit"
         } else {
-            "Tab:select  Arrows/hjkl:move  s:snap  m/M:mode  +/-:scale  t:rotate  e:toggle  a:apply  v:apps  w:save  o:load  r:refresh  q:quit"
+            "Tab:select  Arrows/hjkl:move  s:snap  m/M:mode  +/-:scale  t:rotate  e:toggle  a:apply  v:apps  u:audio  w:save  o:load  r:refresh  q:quit"
         };
         let help = Paragraph::new(help_text)
             .style(Style::default().fg(Color::DarkGray))
@@ -756,6 +819,26 @@ impl<'a> App<'a> {
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(Color::Cyan))
                         .title(" Load Profile (Enter / Esc) "),
+                );
+                frame.render_widget(list, area);
+            }
+            ModeState::AudioSelect { sinks, cursor } => {
+                let area = centered_rect(64, 10, frame.area());
+                frame.render_widget(Clear, area);
+                let items: Vec<ListItem> = sinks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let prefix = if i == *cursor { "> " } else { "  " };
+                        let mark = if s.is_default { " [active]" } else { "" };
+                        ListItem::new(format!("{prefix}{}{mark}", s.label))
+                    })
+                    .collect();
+                let list = List::new(items).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Cyan))
+                        .title(" Audio Output (Enter / Esc) "),
                 );
                 frame.render_widget(list, area);
             }
