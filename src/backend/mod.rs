@@ -1,6 +1,6 @@
 pub mod niri;
 
-use crate::model::{Output, WindowInfo};
+use crate::model::{Output, WindowAction, WindowInfo};
 
 pub trait DisplayBackend {
     fn name(&self) -> &'static str;
@@ -11,6 +11,12 @@ pub trait DisplayBackend {
         &self,
         window_id: u64,
         output_name: &str,
+        dry_run: bool,
+    ) -> Result<String, String>;
+    fn window_action(
+        &self,
+        window_id: u64,
+        action: WindowAction,
         dry_run: bool,
     ) -> Result<String, String>;
 }

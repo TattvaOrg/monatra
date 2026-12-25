@@ -14,7 +14,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
 use crate::backend::DisplayBackend;
 use crate::layout::{SnapDirection, find_overlaps, normalize_origin, nudge_output, snap_output};
-use crate::model::{Output, WindowInfo};
+use crate::model::{Output, WindowAction, WindowInfo};
 use crate::persist::{
     ProfileStore, apply_saved_profile, default_profiles_path, load_profiles, save_profiles,
     snapshot_outputs,
@@ -237,6 +237,9 @@ impl<'a> App<'a> {
                         }
                     }
                     KeyCode::Enter | KeyCode::Char(' ') => self.move_selected_window(),
+                    KeyCode::Char('f') => self.run_window_action(WindowAction::Focus),
+                    KeyCode::Char('F') => self.run_window_action(WindowAction::Fullscreen),
+                    KeyCode::Char('x') => self.run_window_action(WindowAction::Close),
                     KeyCode::Char('r') => {
                         self.refresh_outputs();
                         self.refresh_windows();
@@ -463,6 +466,31 @@ impl<'a> App<'a> {
         }
     }
 
+    fn run_window_action(&mut self, action: WindowAction) {
+        let Some(win) = self.windows.get(self.selected_window).cloned() else {
+            self.status = "No window selected".to_string();
+            return;
+        };
+        match self.backend.window_action(win.id, action, self.dry_run) {
+            Ok(cmd) => {
+                if self.dry_run {
+                    self.status = format!("Dry-run: {cmd}");
+                } else {
+                    let label = match action {
+                        WindowAction::Focus => "Focused",
+                        WindowAction::Fullscreen => "Toggled fullscreen for",
+                        WindowAction::Close => "Closed",
+                    };
+                    self.status = format!("{label} {}", win.app_id);
+                    self.refresh_windows();
+                }
+            }
+            Err(err) => {
+                self.status = format!("Action failed: {err}");
+            }
+        }
+    }
+
     fn save_profile(&mut self, name: &str) {
         let path = match default_profiles_path() {
             Ok(p) => p,
@@ -554,7 +582,7 @@ impl<'a> App<'a> {
         frame.render_widget(status_p, outer[1]);
 
         let help_text = if self.mode == ModeState::Windows {
-            "Up/Down:app  Left/Right/Tab:target-screen  Enter:move  r:refresh  v/Esc:layout  q:quit"
+            "Up/Down:app  Left/Right/Tab:screen  Enter:move  f:focus  F:fullscreen  x:close  r:refresh  v/Esc:layout  q:quit"
         } else {
             "Tab:select  Arrows/hjkl:move  s:snap  m/M:mode  +/-:scale  t:rotate  e:toggle  a:apply  v:apps  w:save  o:load  r:refresh  q:quit"
         };
