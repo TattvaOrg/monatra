@@ -9,6 +9,9 @@ Terminal UI multi-monitor manager in Rust for Niri and Lniri.
 - Mode (resolution and refresh rate), scale, rotation/transform, and enable/disable controls
 - 12-second auto-revert confirmation when applying changes
 - Named layout profiles stored in `~/.config/monatra/profiles.json`
+- Apps/Windows view to move, focus, fullscreen, or close apps across screens
+- Audio output switcher (HDMI/TV vs speakers) via PipeWire/PulseAudio (`pactl`)
+- Hotplug watcher (`--watch`) to auto-apply matching saved profiles on connect/disconnect
 
 ## Install
 
@@ -31,11 +34,13 @@ install -Dm755 target/release/monatra ~/.local/bin/monatra
 monatra                  # Launch interactive TUI
 monatra --list           # List connected outputs
 monatra --profile tv     # Apply saved profile
+monatra --watch          # Auto-apply matching profile on hotplug
 monatra --dry-run        # Preview commands without applying
 ```
 
 ## TUI Keybindings
 
+Layout view:
 - `Tab` / `n` / `p`: select next or previous monitor
 - `Arrows` or `h/j/k/l`: move position by 10px (`H/J/K/L` for 50px)
 - `s` then `Left/Right/Up/Down`: snap selected monitor relative to anchor
@@ -45,6 +50,17 @@ monatra --dry-run        # Preview commands without applying
 - `t`: cycle transform/rotation
 - `e`: enable or disable output
 - `a`: apply layout (12s countdown; `y`/`Enter` to confirm, `n`/`Esc` to revert)
+- `v`: open Apps/Windows view
+- `u`: switch audio output sink
 - `w` / `o`: save or load profile in `~/.config/monatra/profiles.json`
 - `r`: refresh outputs
 - `q`: quit
+
+Apps/Windows view (`v`):
+- `Up` / `Down` or `j` / `k`: select open app window
+- `Left` / `Right` or `Tab`: select target screen
+- `Enter` / `Space`: move app to target screen
+- `f`: focus app
+- `F`: toggle fullscreen
+- `x`: close app
+- `v` / `Esc`: return to Layout view
