@@ -1,0 +1,55 @@
+name: Rolling Release
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - '.gitignore'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --all-targets
+
+      - name: Build release binary
+        run: |
+          cargo build --release
+          strip target/release/monatra
+          cp target/release/monatra monatra-linux-amd64
+          sha256sum monatra-linux-amd64 > monatra-linux-amd64.sha256
+
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git tag -f rolling
+          git push -f origin rolling
+          if gh release view rolling >/dev/null 2>&1; then
+            gh release upload rolling monatra-linux-amd64 monatra-linux-amd64.sha256 --clobber
+          else
+            gh release create rolling monatra-linux-amd64 monatra-linux-amd64.sha256 --prerelease --title "Rolling" --notes "Rolling build from main"
+          fi
