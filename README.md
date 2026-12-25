@@ -10,7 +10,7 @@ Terminal UI multi-monitor manager in Rust for Niri and Lniri.
 - 12-second auto-revert confirmation when applying changes
 - Named layout profiles stored in `~/.config/monatra/profiles.json`
 - Apps/Windows view to move, focus, fullscreen, or close apps across screens
-- Audio output switcher (HDMI/TV vs speakers) via PipeWire/PulseAudio (`pactl`)
+- Audio output switcher (laptop speakers, headphone jack, TV HDMI, Bluetooth) via `pactl`, moving active streams automatically
 - Hotplug watcher (`--watch`) to auto-apply matching saved profiles on connect/disconnect
 
 ## Install
@@ -51,9 +51,9 @@ Layout view:
 - `e`: enable or disable output
 - `a`: apply layout (12s countdown; `y`/`Enter` to confirm, `n`/`Esc` to revert)
 - `v`: open Apps/Windows view
-- `u`: switch audio output sink
+- `r`: switch audio output (speakers, headphones, HDMI TV, Bluetooth)
 - `w` / `o`: save or load profile in `~/.config/monatra/profiles.json`
-- `r`: refresh outputs
+- `R`: refresh outputs
 - `q`: quit
 
 Apps/Windows view (`v`):
@@ -63,4 +63,6 @@ Apps/Windows view (`v`):
 - `f`: focus app
 - `F`: toggle fullscreen
 - `x`: close app
+- `r`: switch audio output
+- `R`: refresh apps and screens
 - `v` / `Esc`: return to Layout view
