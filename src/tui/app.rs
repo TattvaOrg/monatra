@@ -1,0 +1,581 @@
+use std::io;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
+
+use crate::backend::DisplayBackend;
+use crate::layout::{SnapDirection, find_overlaps, normalize_origin, nudge_output, snap_output};
+use crate::model::Output;
+use crate::persist::{
+    ProfileStore, apply_saved_profile, default_profiles_path, load_profiles, save_profiles,
+    snapshot_outputs,
+};
+use crate::tui::canvas::render_canvas;
+
+const ROLLBACK_SECONDS: u64 = 12;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModeState {
+    Normal,
+    SnapSelect,
+    ConfirmApply { deadline: Instant },
+    SaveProfile { input: String },
+    LoadProfile { names: Vec<String>, cursor: usize },
+}
+
+pub struct App<'a> {
+    backend: &'a dyn DisplayBackend,
+    outputs: Vec<Output>,
+    snapshot_before_apply: Option<Vec<Output>>,
+    selected: usize,
+    dry_run: bool,
+    status: String,
+    mode: ModeState,
+}
+
+impl<'a> App<'a> {
+    pub fn new(backend: &'a dyn DisplayBackend, outputs: Vec<Output>, dry_run: bool) -> Self {
+        Self {
+            backend,
+            outputs,
+            snapshot_before_apply: None,
+            selected: 0,
+            dry_run,
+            status: format!(
+                "Loaded {} output(s) via {}",
+                if dry_run { "dry-run" } else { "live" },
+                backend.name()
+            ),
+            mode: ModeState::Normal,
+        }
+    }
+
+    pub fn run(&mut self) -> Result<(), String> {
+        enable_raw_mode().map_err(|e| format!("failed to enable raw mode: {e}"))?;
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen)
+            .map_err(|e| format!("failed to enter alternate screen: {e}"))?;
+
+        let backend = CrosstermBackend::new(stdout);
+        let mut terminal =
+            Terminal::new(backend).map_err(|e| format!("failed to init terminal: {e}"))?;
+
+        let res = self.event_loop(&mut terminal);
+
+        let _ = disable_raw_mode();
+        let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = terminal.show_cursor();
+
+        res
+    }
+
+    fn event_loop(
+        &mut self,
+        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    ) -> Result<(), String> {
+        loop {
+            if let ModeState::ConfirmApply { deadline } = self.mode
+                && Instant::now() >= deadline
+            {
+                self.revert_apply();
+            }
+
+            terminal
+                .draw(|f| self.draw(f))
+                .map_err(|e| format!("draw failed: {e}"))?;
+
+            if event::poll(Duration::from_millis(200)).map_err(|e| format!("poll failed: {e}"))?
+                && let Event::Key(key) = event::read().map_err(|e| format!("read failed: {e}"))?
+                && self.handle_key(key)?
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) -> Result<bool, String> {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return Ok(true);
+        }
+
+        match &mut self.mode {
+            ModeState::ConfirmApply { .. } => {
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Enter => {
+                        self.snapshot_before_apply = None;
+                        self.mode = ModeState::Normal;
+                        self.status = "Layout confirmed".to_string();
+                    }
+                    KeyCode::Char('n') | KeyCode::Esc => {
+                        self.revert_apply();
+                    }
+                    _ => {}
+                }
+                return Ok(false);
+            }
+            ModeState::SaveProfile { input } => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.mode = ModeState::Normal;
+                        self.status = "Save cancelled".to_string();
+                    }
+                    KeyCode::Enter => {
+                        let name = input.trim().to_string();
+                        self.mode = ModeState::Normal;
+                        if !name.is_empty() {
+                            self.save_profile(&name);
+                        } else {
+                            self.status = "Profile name cannot be empty".to_string();
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        input.pop();
+                    }
+                    KeyCode::Char(c) => {
+                        input.push(c);
+                    }
+                    _ => {}
+                }
+                return Ok(false);
+            }
+            ModeState::LoadProfile { names, cursor } => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.mode = ModeState::Normal;
+                        self.status = "Profile load cancelled".to_string();
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if *cursor > 0 {
+                            *cursor -= 1;
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if *cursor + 1 < names.len() {
+                            *cursor += 1;
+                        }
+                    }
+                    KeyCode::Enter => {
+                        let chosen = names.get(*cursor).cloned();
+                        self.mode = ModeState::Normal;
+                        if let Some(name) = chosen {
+                            self.load_profile(&name);
+                        }
+                    }
+                    _ => {}
+                }
+                return Ok(false);
+            }
+            ModeState::SnapSelect => {
+                let dir = match key.code {
+                    KeyCode::Left | KeyCode::Char('h') => Some(SnapDirection::LeftOf),
+                    KeyCode::Right | KeyCode::Char('l') => Some(SnapDirection::RightOf),
+                    KeyCode::Up | KeyCode::Char('k') => Some(SnapDirection::Above),
+                    KeyCode::Down | KeyCode::Char('j') => Some(SnapDirection::Below),
+                    KeyCode::Esc => {
+                        self.mode = ModeState::Normal;
+                        self.status = "Snap cancelled".to_string();
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(dir) = dir {
+                    if self.outputs.len() >= 2 {
+                        let anchor = if self.selected == 0 { 1 } else { 0 };
+                        snap_output(&mut self.outputs, self.selected, anchor, dir);
+                        self.status = format!(
+                            "Snapped {} relative to {}",
+                            self.outputs[self.selected].name, self.outputs[anchor].name
+                        );
+                    }
+                    self.mode = ModeState::Normal;
+                }
+                return Ok(false);
+            }
+            ModeState::Normal => {}
+        }
+
+        match key.code {
+            KeyCode::Char('q') => return Ok(true),
+            KeyCode::Tab | KeyCode::Char('n') => self.select_next(),
+            KeyCode::BackTab | KeyCode::Char('p') => self.select_prev(),
+            KeyCode::Left | KeyCode::Char('h') => self.nudge(-10, 0),
+            KeyCode::Right | KeyCode::Char('l') => self.nudge(10, 0),
+            KeyCode::Up | KeyCode::Char('k') => self.nudge(0, -10),
+            KeyCode::Down | KeyCode::Char('j') => self.nudge(0, 10),
+            KeyCode::Char('H') => self.nudge(-50, 0),
+            KeyCode::Char('L') => self.nudge(50, 0),
+            KeyCode::Char('K') => self.nudge(0, -50),
+            KeyCode::Char('J') => self.nudge(0, 50),
+            KeyCode::Char('0') => {
+                normalize_origin(&mut self.outputs);
+                self.status = "Normalized origin to (0, 0)".to_string();
+            }
+            KeyCode::Char('s') => {
+                if self.outputs.len() < 2 {
+                    self.status = "Need at least 2 outputs to snap".to_string();
+                } else {
+                    self.mode = ModeState::SnapSelect;
+                    self.status =
+                        "Snap mode: press Left/Right/Up/Down (or Esc to cancel)".to_string();
+                }
+            }
+            KeyCode::Char('m') | KeyCode::Char(']') => self.cycle_mode(1),
+            KeyCode::Char('M') | KeyCode::Char('[') => self.cycle_mode(-1),
+            KeyCode::Char('+') | KeyCode::Char('=') => self.adjust_scale(0.25),
+            KeyCode::Char('-') => self.adjust_scale(-0.25),
+            KeyCode::Char('t') => self.cycle_transform(),
+            KeyCode::Char('e') => self.toggle_enabled(),
+            KeyCode::Char('a') => self.apply_changes(),
+            KeyCode::Char('r') => self.refresh_outputs(),
+            KeyCode::Char('w') => {
+                self.mode = ModeState::SaveProfile {
+                    input: String::new(),
+                };
+            }
+            KeyCode::Char('o') => self.open_load_profile(),
+            _ => {}
+        }
+
+        Ok(false)
+    }
+
+    fn select_next(&mut self) {
+        if !self.outputs.is_empty() {
+            self.selected = (self.selected + 1) % self.outputs.len();
+        }
+    }
+
+    fn select_prev(&mut self) {
+        if !self.outputs.is_empty() {
+            self.selected = (self.selected + self.outputs.len() - 1) % self.outputs.len();
+        }
+    }
+
+    fn nudge(&mut self, dx: i32, dy: i32) {
+        nudge_output(&mut self.outputs, self.selected, dx, dy);
+        if let Some(out) = self.outputs.get(self.selected) {
+            self.status = format!("Moved {} to ({}, {})", out.name, out.x, out.y);
+        }
+    }
+
+    fn cycle_mode(&mut self, delta: isize) {
+        if let Some(out) = self.outputs.get_mut(self.selected) {
+            if out.modes.is_empty() {
+                return;
+            }
+            let len = out.modes.len() as isize;
+            let cur = out.current_mode.unwrap_or(0) as isize;
+            let next = (cur + delta).rem_euclid(len) as usize;
+            out.current_mode = Some(next);
+            let label = out.modes[next].format_short();
+            self.status = format!("{} mode: {}", out.name, label);
+        }
+    }
+
+    fn adjust_scale(&mut self, delta: f64) {
+        if let Some(out) = self.outputs.get_mut(self.selected) {
+            let next = (out.scale + delta).clamp(0.5, 4.0);
+            out.scale = (next * 100.0).round() / 100.0;
+            self.status = format!("{} scale: {:.2}", out.name, out.scale);
+        }
+    }
+
+    fn cycle_transform(&mut self) {
+        if let Some(out) = self.outputs.get_mut(self.selected) {
+            out.transform = out.transform.next();
+            self.status = format!("{} transform: {}", out.name, out.transform);
+        }
+    }
+
+    fn toggle_enabled(&mut self) {
+        let enabled_count = self.outputs.iter().filter(|o| o.enabled).count();
+        if let Some(out) = self.outputs.get_mut(self.selected) {
+            if out.enabled && enabled_count <= 1 {
+                self.status = "Cannot disable the last active output".to_string();
+                return;
+            }
+            out.enabled = !out.enabled;
+            self.status = format!(
+                "{} {}",
+                out.name,
+                if out.enabled { "enabled" } else { "disabled" }
+            );
+        }
+    }
+
+    fn apply_changes(&mut self) {
+        normalize_origin(&mut self.outputs);
+        let overlaps = find_overlaps(&self.outputs);
+        if !overlaps.is_empty() {
+            self.status = "Warning: overlapping outputs detected; continuing apply".to_string();
+        }
+
+        let prev = match self.backend.list_outputs() {
+            Ok(list) => Some(list),
+            Err(_) => Some(self.outputs.clone()),
+        };
+
+        match self.backend.apply_outputs(&self.outputs, self.dry_run) {
+            Ok(cmds) => {
+                if self.dry_run {
+                    self.status = format!("Dry-run: {} command(s) ready", cmds.len());
+                } else {
+                    self.snapshot_before_apply = prev;
+                    self.mode = ModeState::ConfirmApply {
+                        deadline: Instant::now() + Duration::from_secs(ROLLBACK_SECONDS),
+                    };
+                    self.status = format!("Applied {} command(s)", cmds.len());
+                }
+            }
+            Err(err) => {
+                self.status = format!("Apply error: {err}");
+            }
+        }
+    }
+
+    fn revert_apply(&mut self) {
+        if let Some(prev) = self.snapshot_before_apply.take() {
+            self.outputs = prev;
+            match self.backend.apply_outputs(&self.outputs, self.dry_run) {
+                Ok(_) => self.status = "Reverted to previous layout".to_string(),
+                Err(err) => self.status = format!("Revert failed: {err}"),
+            }
+        }
+        self.mode = ModeState::Normal;
+    }
+
+    fn refresh_outputs(&mut self) {
+        match self.backend.list_outputs() {
+            Ok(list) => {
+                self.outputs = list;
+                if self.selected >= self.outputs.len() {
+                    self.selected = 0;
+                }
+                self.status = format!("Refreshed {} output(s)", self.outputs.len());
+            }
+            Err(err) => {
+                self.status = format!("Refresh failed: {err}");
+            }
+        }
+    }
+
+    fn save_profile(&mut self, name: &str) {
+        let path = match default_profiles_path() {
+            Ok(p) => p,
+            Err(err) => {
+                self.status = err;
+                return;
+            }
+        };
+        let mut store = load_profiles(&path).unwrap_or_else(|_| ProfileStore::default());
+        store
+            .profiles
+            .insert(name.to_string(), snapshot_outputs(&self.outputs));
+        match save_profiles(&path, &store) {
+            Ok(()) => self.status = format!("Saved profile '{name}' to {}", path.display()),
+            Err(err) => self.status = err,
+        }
+    }
+
+    fn open_load_profile(&mut self) {
+        let path = match default_profiles_path() {
+            Ok(p) => p,
+            Err(err) => {
+                self.status = err;
+                return;
+            }
+        };
+        match load_profiles(&path) {
+            Ok(store) => {
+                if store.profiles.is_empty() {
+                    self.status = format!("No profiles found in {}", path.display());
+                } else {
+                    let names: Vec<String> = store.profiles.keys().cloned().collect();
+                    self.mode = ModeState::LoadProfile { names, cursor: 0 };
+                }
+            }
+            Err(err) => self.status = err,
+        }
+    }
+
+    fn load_profile(&mut self, name: &str) {
+        let path = match default_profiles_path() {
+            Ok(p) => p,
+            Err(err) => {
+                self.status = err;
+                return;
+            }
+        };
+        match load_profiles(&path) {
+            Ok(store) => {
+                if let Some(saved) = store.profiles.get(name) {
+                    apply_saved_profile(&mut self.outputs, saved);
+                    self.status = format!("Loaded profile '{name}' (press 'a' to apply)");
+                } else {
+                    self.status = format!("Profile '{name}' not found");
+                }
+            }
+            Err(err) => self.status = err,
+        }
+    }
+
+    fn draw(&self, frame: &mut ratatui::Frame) {
+        let outer = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(10),
+                Constraint::Length(3),
+                Constraint::Length(2),
+            ])
+            .split(frame.area());
+
+        let main_panes = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+            .split(outer[0]);
+
+        render_canvas(frame, main_panes[0], &self.outputs, self.selected);
+        self.render_inspector(frame, main_panes[1]);
+
+        let status_block = Block::default().borders(Borders::ALL).title(" Status ");
+        let status_p = Paragraph::new(self.status.as_str()).block(status_block);
+        frame.render_widget(status_p, outer[1]);
+
+        let help = Paragraph::new(
+            "Tab:select  Arrows/hjkl:move  s:snap  m/M:mode  +/-:scale  t:rotate  e:toggle  a:apply  w:save  o:load  r:refresh  q:quit",
+        )
+        .style(Style::default().fg(Color::DarkGray))
+        .wrap(Wrap { trim: true });
+        frame.render_widget(help, outer[2]);
+
+        self.render_modal(frame);
+    }
+
+    fn render_inspector(&self, frame: &mut ratatui::Frame, area: Rect) {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(6), Constraint::Min(6)])
+            .split(area);
+
+        let items: Vec<ListItem> = self
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                let marker = if i == self.selected { "*" } else { " " };
+                let state = if o.enabled { "on" } else { "off" };
+                let line = format!("{marker} {} [{state}] ({}, {})", o.name, o.x, o.y);
+                let style = if i == self.selected {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                ListItem::new(line).style(style)
+            })
+            .collect();
+
+        let list =
+            List::new(items).block(Block::default().borders(Borders::ALL).title(" Outputs "));
+        frame.render_widget(list, chunks[0]);
+
+        let detail_text = if let Some(out) = self.outputs.get(self.selected) {
+            let mode_str = out
+                .selected_mode()
+                .map(|m| m.format_short())
+                .unwrap_or_else(|| "none".to_string());
+            let (lw, lh) = out.effective_logical_size();
+            format!(
+                "Name: {}\nStatus: {}\nPosition: {}, {}\nLogical: {}x{}\nMode: {}\nScale: {:.2}\nTransform: {}",
+                out.display_label(),
+                if out.enabled { "enabled" } else { "disabled" },
+                out.x,
+                out.y,
+                lw,
+                lh,
+                mode_str,
+                out.scale,
+                out.transform
+            )
+        } else {
+            "No output selected".to_string()
+        };
+
+        let details = Paragraph::new(detail_text)
+            .block(Block::default().borders(Borders::ALL).title(" Inspector "))
+            .wrap(Wrap { trim: true });
+        frame.render_widget(details, chunks[1]);
+    }
+
+    fn render_modal(&self, frame: &mut ratatui::Frame) {
+        match &self.mode {
+            ModeState::ConfirmApply { deadline } => {
+                let remaining = deadline.saturating_duration_since(Instant::now()).as_secs();
+                let area = centered_rect(54, 7, frame.area());
+                frame.render_widget(Clear, area);
+                let text = format!(
+                    "Keep this display layout?\n\nPress y or Enter to confirm.\nPress n or Esc to revert.\n\nReverting automatically in {remaining}s."
+                );
+                let p = Paragraph::new(text)
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .border_style(Style::default().fg(Color::Yellow))
+                            .title(" Confirm Layout "),
+                    )
+                    .wrap(Wrap { trim: true });
+                frame.render_widget(p, area);
+            }
+            ModeState::SaveProfile { input } => {
+                let area = centered_rect(50, 6, frame.area());
+                frame.render_widget(Clear, area);
+                let text = format!("Profile name: {input}_\n\nEnter: save   Esc: cancel");
+                let p = Paragraph::new(text).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Cyan))
+                        .title(" Save Profile "),
+                );
+                frame.render_widget(p, area);
+            }
+            ModeState::LoadProfile { names, cursor } => {
+                let area = centered_rect(50, 10, frame.area());
+                frame.render_widget(Clear, area);
+                let items: Vec<ListItem> = names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| {
+                        let prefix = if i == *cursor { "> " } else { "  " };
+                        ListItem::new(format!("{prefix}{n}"))
+                    })
+                    .collect();
+                let list = List::new(items).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Cyan))
+                        .title(" Load Profile (Enter / Esc) "),
+                );
+                frame.render_widget(list, area);
+            }
+            ModeState::Normal | ModeState::SnapSelect => {}
+        }
+    }
+}
+
+fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
+    let w = width.min(area.width);
+    let h = height.min(area.height);
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    Rect::new(x, y, w, h)
+}
